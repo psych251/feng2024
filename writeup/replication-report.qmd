@@ -959,6 +959,71 @@ if (!have_phase2) {
 }
 ```
 
+### Actual sample
+
+```{r}
+#| label: phase2-sample
+#| eval: !expr have_phase2
+# Phase 2 sample: participants at each step (rows of participants.csv are sessions), then age,
+# gender and time taken for the analysed participants.
+p2p <- phase2$participants
+n_choice2 <- phase2$trials |> filter(task == "choice") |> count(participant_id, name = "n_choice")
+tibble(
+  Step = c("Started (sessions)", "Passed the device check (computer with keyboard)",
+           "Passed the headphone check (5 or more of 6)", "Completed the task (all 60 choice trials)",
+           "Met the preregistered exclusion rule", "Analysed (after post-hoc exclusions; see Deviations)"),
+  N = c(nrow(p2p), sum(p2p$device_supported %in% TRUE), sum(p2p$headphone_passed %in% TRUE),
+        nrow(phase2$complete |> filter(headphone_passed %in% TRUE) |> left_join(n_choice2, by = "participant_id") |> filter(n_choice == 60)),
+        nrow(phase2$keep_preregistered), nrow(phase2$keep))
+) |>
+  knitr::kable(caption = "Phase 2: participants at each step, in the order they occur.")
+```
+
+```{r}
+#| label: phase2-prolific
+#| eval: !expr have_phase2
+# Reconciliation of Prolific submissions with the recorded data. Counts are typed in from the
+# Prolific dashboard / demographic export (which contains Prolific IDs and is not in this public
+# repository); each was matched to the Firebase data by Prolific ID.
+tibble(
+  Group = c("Completed on Prolific (approved or awaiting review)",
+            "  Approved on Prolific, but no data recorded (2 never opened the task page; 1 stopped before the sound check)",
+            "  Submitted without a completion code after 55 of 60 choice trials (fails the preregistered rule)",
+            "  Met the preregistered rule (passed the sound check, all 60 choice trials)",
+            "Timed out on Prolific but completed all 60 choice trials (excluded after data collection; see Deviations)",
+            "Analysed"),
+  N = c(250, 3, 1, 246, 1, 246)
+) |>
+  knitr::kable(caption = "Phase 2: Prolific completions and analysed participants. 250 completions on Prolific minus 3 without data and 1 without all 60 trials leaves 246 who met the preregistered rule among them; together with 1 timed-out participant who also met it (247), the post-hoc exclusion of that participant leaves 246 analysed.")
+```
+
+```{r}
+#| label: phase2-demographics
+#| eval: !expr have_phase2
+#| results: asis
+demo2 <- phase2$trials |>
+  filter(task == "demographics", participant_id %in% phase2$keep$participant_id) |>
+  mutate(resp = map(response, ~ fromJSON(.x))) |>
+  transmute(participant_id,
+            age    = map_dbl(resp, ~ as.numeric(.x$age %||% NA)),
+            gender = map_chr(resp, ~ as.character(.x$gender %||% NA)))
+minutes2 <- phase2$keep |>
+  transmute(minutes = as.numeric(difftime(as.POSIXct(ended_at), as.POSIXct(started_at), units = "mins")))
+if (nrow(demo2) > 0) {
+  demo2 |>
+    summarise(N = n(), `Mean age` = round(mean(age, na.rm = TRUE), 1), `SD age` = round(sd(age, na.rm = TRUE), 1),
+              `Age not given` = sum(is.na(age))) |>
+    bind_cols(minutes2 |> summarise(`Median minutes` = round(median(minutes), 1),
+                                    `IQR minutes` = sprintf("%.1f to %.1f", quantile(minutes, 0.25), quantile(minutes, 0.75)))) |>
+    knitr::kable(caption = "Phase 2: age and time taken, analysed sample.") |> cat(sep = "\n")
+  cat("\n\n")
+  demo2 |> count(Gender = replace_na(gender, "Not given")) |>
+    knitr::kable(caption = "Phase 2: gender of the analysed sample.") |> cat(sep = "\n")
+}
+```
+
+### Confirmatory analysis
+
 ```{r}
 #| label: phase2-results
 #| eval: !expr have_phase2
@@ -974,6 +1039,41 @@ if (!is.null(p2_stats)) {
 ```
 
 ```{r}
+#| label: phase2-confirmatory
+#| eval: !expr have_phase2
+# Key test (preregistered): per participant, % risky choices after rare minus after common
+# sequences (60 trials: 15 rare, 45 common); two-sided Wilcoxon signed-rank test against zero.
+pe2 <- person_effects(phase2)
+effect_summary(pe2$risk_diff) |>
+  transmute(N, `Mean (points)` = round(estimate, 2), SEM = round(sem, 2),
+            `95% CI` = sprintf("[%.2f, %.2f]", ci_low, ci_high), d_z = round(dz, 2), V, p = fmt_p(p)) |>
+  knitr::kable(caption = "Phase 2 key test: rare minus common risky choices, per participant (Wilcoxon signed-rank).")
+```
+
+```{r}
+#| label: phase2-comparison
+#| eval: !expr have_phase2
+# The three studies side by side, with the median and Hodges-Lehmann estimate (what the
+# Wilcoxon test is about) next to the mean.
+hl_est <- function(x) { x <- x[!is.na(x)]; w <- outer(x, x, "+") / 2; median(w[upper.tri(w, diag = TRUE)]) }
+cmp_row <- function(study, x) {
+  e <- effect_summary(x)
+  tibble(Study = study, N = e$N, `Mean (points)` = sprintf("%.2f", e$estimate),
+         `95% CI` = sprintf("[%.2f, %.2f]", e$ci_low, e$ci_high), d_z = sprintf("%.2f", e$dz),
+         Median = sprintf("%.2f", median(x, na.rm = TRUE)), `Hodges-Lehmann` = sprintf("%.2f", hl_est(x)),
+         `Wilcoxon p` = fmt_p(e$p))
+}
+bind_rows(
+  tibble(Study = "Original (Experiment 2)", N = original_n, `Mean (points)` = sprintf("%.2f", original_mean),
+         `95% CI` = sprintf("[%.2f, %.2f]", orig_ci[1], orig_ci[2]), d_z = sprintf("%.2f", original_dz),
+         Median = "", `Hodges-Lehmann` = "", `Wilcoxon p` = "< .001"),
+  if (have_data) cmp_row("Phase 1: replication (120 trials)", person_effects(phase1)$risk_diff),
+  cmp_row("Phase 2: extension (60 trials)", pe2$risk_diff)
+) |>
+  knitr::kable(caption = "Rare minus common risky choices in the original study, Phase 1 and Phase 2.")
+```
+
+```{r}
 #| label: fig-phase2
 #| eval: !expr have_phase2
 #| fig-cap: "Percentage of risky choices after common and rare tone sequences: original Experiment 2, Phase 1 replication, and Phase 2 extension. Error bars are 95% confidence intervals."
@@ -982,6 +1082,68 @@ if (!is.null(p2_stats)) {
 comparison_plot(Original = original_rates,
                 `Phase 1: replication` = if (have_data) sequence_rates(person_effects(phase1)),
                 `Phase 2: extension` = sequence_rates(person_effects(phase2)))
+```
+
+### Sensitivity check
+
+```{r}
+#| label: phase2-sensitivity
+#| eval: !expr have_phase2
+# Sensitivity check: the key test with the preregistered exclusion rule only, i.e. including the
+# participant excluded after data collection (see Deviations).
+pe2_prereg <- person_effects(list(trials = phase2$trials, keep = phase2$keep_preregistered))
+bind_rows(
+  effect_summary(pe2$risk_diff) |> mutate(Sample = "Analysed (after post-hoc exclusion)"),
+  effect_summary(pe2_prereg$risk_diff) |> mutate(Sample = "Preregistered rule only")
+) |>
+  transmute(Sample, N, `Mean (points)` = round(estimate, 2), `95% CI` = sprintf("[%.2f, %.2f]", ci_low, ci_high),
+            d_z = round(dz, 2), p = map_chr(p, fmt_p)) |>
+  knitr::kable(caption = "Phase 2 sensitivity check: key test with and without the post-hoc exclusion.")
+```
+
+### Exploratory analyses
+
+```{r}
+#| label: phase2-stay-type
+#| eval: !expr have_phase2
+# Exploratory, as in Phase 1: stay rate (same choice as the previous trial), rare minus common,
+# and the key difference by option type.
+effect_summary(pe2$stay_diff) |>
+  transmute(N, `Mean (points)` = round(estimate, 2), SEM = round(sem, 2),
+            `95% CI` = sprintf("[%.2f, %.2f]", ci_low, ci_high), p = fmt_p(p)) |>
+  knitr::kable(caption = sprintf("Phase 2 stay rate, rare minus common (original: %.2f +/- %.2f).", original_stay_mean, original_stay_sem))
+phase2$trials |>
+  filter(task == "choice", participant_id %in% phase2$keep$participant_id) |>
+  mutate(rare = as.logical(rare), chose_risky = as.numeric(chose_risky)) |>
+  group_by(participant_id, option_type) |>
+  summarise(diff = 100 * (mean(chose_risky[rare]) - mean(chose_risky[!rare])), .groups = "drop") |>
+  group_by(`Option type` = option_type) |>
+  summarise(N = sum(!is.na(diff)), `Mean (points)` = round(mean(diff, na.rm = TRUE), 2),
+            SEM = round(sd(diff, na.rm = TRUE) / sqrt(sum(!is.na(diff))), 2), .groups = "drop") |>
+  knitr::kable(caption = "Phase 2: risky choices, rare minus common, by option type.")
+```
+
+```{r}
+#| label: phase2-ttest
+#| eval: !expr have_phase2
+# Exploratory (not preregistered; added after seeing the Phase 2 data): one-sample t-test of the
+# per-participant rare-minus-common difference against zero, next to the preregistered Wilcoxon
+# signed-rank test. The t-test is about the MEAN; the Wilcoxon test is about the typical person
+# (pseudo-median), so the two can disagree when a minority of people carry the effect.
+t_row <- function(label, x) {
+  x  <- x[!is.na(x)]
+  tt <- t.test(x, mu = 0)
+  ws <- effect_summary(x)
+  tibble(Sample = label, N = length(x), `Mean (points)` = round(mean(x), 2),
+         `95% CI` = sprintf("[%.2f, %.2f]", tt$conf.int[1], tt$conf.int[2]),
+         t = round(unname(tt$statistic), 2), df = unname(tt$parameter),
+         `t-test p` = fmt_p(tt$p.value), `Wilcoxon p (preregistered)` = fmt_p(ws$p))
+}
+bind_rows(
+  if (have_data) t_row("Phase 1: replication", person_effects(phase1)$risk_diff),
+  t_row("Phase 2: extension", person_effects(phase2)$risk_diff)
+) |>
+  knitr::kable(caption = "Exploratory: one-sample t-test of rare minus common risky choices against zero (two-sided), with the preregistered Wilcoxon signed-rank p for comparison.")
 ```
 
 ```{r}
@@ -1009,6 +1171,181 @@ bind_rows(
             `95% CI` = sprintf("[%.2f, %.2f]", ci_low, ci_high), d_z = round(dz, 2), p = map_chr(p, fmt_p)) |>
   knitr::kable(caption = "Exploratory: pooled rare minus common risky choices (Wilcoxon signed-rank test against zero).")
 ```
+
+### Exploratory: frozen cognitive models and rule bots
+
+<!-- Olivia: your text here (see the notes in the chunks below for what each table/figure shows). -->
+
+<!-- Equations: cite them in your text as @eq-utility, @eq-feng-model, @eq-model-a, @eq-pseudo-r2 and @eq-boltzmann. -->
+
+$$
+\begin{aligned}
+U(x) &= \begin{cases} x^{\alpha^+} & x>0\\ 0 & x=0\\ -\lambda\,(-x)^{\alpha^-} & x<0\end{cases}\\[4pt]
+\Delta U_t &= 0.5\,U(G_t) + 0.5\,U(L_t) - U(C_t)
+\end{aligned}
+$$ {#eq-utility}
+
+$$
+\begin{aligned}
+P(y_{it}=1) &= \sigma\!\left(\mu_i\,\Delta U_t + \rho_{it}\,s_{it} + \beta_{it}\right), \qquad \sigma(x)=\frac{1}{1+e^{-x}}\\[4pt]
+\rho_{it} &= \rho_i + \Delta\rho_i\,r_t, \qquad \beta_{it} = \beta_i + \Delta\beta_i\,r_t
+\end{aligned}
+$$ {#eq-feng-model}
+
+$$
+\begin{aligned}
+P(y_{it}=1) &= \frac{\epsilon_i}{2} + (1-\epsilon_i)\,\sigma\!\left(\eta_{it}\right)\\[4pt]
+\eta_{it} &= \mu_i\,\Delta U_t + \rho_{it}s_{it} + \beta_{it} + b_i\,\text{ahead}_{it} + c_i\,\text{behind}_{it} + h_i\,k_t\\[4pt]
+\text{ahead}_{it} &= \frac{\max(0,\,P_{i,t-1}-500)}{100}, \qquad \text{behind}_{it} = \frac{\max(0,\,500-P_{i,t-1})}{100}
+\end{aligned}
+$$ {#eq-model-a}
+
+$$
+P(y_{it}=1) = \sigma(\beta\, d_t)
+$$ {#eq-boltzmann}
+
+$$
+\begin{aligned}
+\text{pseudo-}R^2 &= 1-\frac{LL_{\text{model}}}{LL_{\text{coin}}}, \qquad LL_{\text{coin}}=N\log 0.5\\[4pt]
+LL &= \sum_i\sum_t\big[y_{it}\log p_{it}+(1-y_{it})\log(1-p_{it})\big]\\[4pt]
+LL_i &= \log\Big[\tfrac{1}{S}\sum_{s}\prod_t P(y_{it}\mid\theta_s)\Big] \quad \text{(hierarchical models, new people)}
+\end{aligned}
+$$ {#eq-pseudo-r2}
+
+```{r}
+#| label: models-load
+# Exploratory (not preregistered): results from a separate modelling project. Cognitive models
+# (strategy models A/A2/A-lin, prospect theory B-Hier/B main) were fitted on Feng & Rutledge's
+# Experiment 2 data (200 people); neural networks (C1-C6, Peterson et al., 2021) were pretrained on
+# choices13k and adapted to Feng's data; rule bots were scored as Boltzmann policies,
+# P(gamble) = sigma(beta * d), sigma(x) = 1 / (1 + exp(-x)), with beta fitted on Feng's data.
+# Everything was then frozen and scored once on the Phase 1 (120 x 120 choices) and Phase 2
+# (246 x 60 choices) participants analysed above; nothing was refitted.
+#
+# Score: McFadden pseudo-R^2 = 1 - LL_model / LL_coin, with
+#   LL = sum_i sum_t [ y_it log p_it + (1 - y_it) log(1 - p_it) ],  LL_coin = N_choices * log(0.5).
+# For the hierarchical models each new person's likelihood is averaged over S people drawn from the
+# fitted population: LL_i = log[ (1/S) sum_s prod_t P(y_it | theta_s) ].
+# The summaries (no participant-level data) are in data/models/, written by the modelling code.
+models_dir  <- file.path("..", "data", "models")
+have_models <- all(file.exists(file.path(models_dir, c("frozen_tests_long.csv", "rules_Phase1.csv",
+                                                       "rules_Phase2.csv", "predicted_effects.csv"))))
+if (have_models) {
+  model_tests <- read_csv(file.path(models_dir, "frozen_tests_long.csv"), show_col_types = FALSE)
+  rule_bots   <- bind_rows(
+    read_csv(file.path(models_dir, "rules_Phase1.csv"), show_col_types = FALSE) |> mutate(sample = "Phase 1"),
+    read_csv(file.path(models_dir, "rules_Phase2.csv"), show_col_types = FALSE) |> mutate(sample = "Phase 2"))
+  model_effects <- read_csv(file.path(models_dir, "predicted_effects.csv"), show_col_types = FALSE)
+  pseudo_r2 <- bind_rows(
+    model_tests |> transmute(model, sample, pseudo_R2 = pseudo_R2_new_people),
+    rule_bots   |> transmute(model = paste0("Rule bot: ", bot), sample, pseudo_R2))
+}
+```
+
+```{r}
+#| label: models-table
+#| eval: !expr have_models
+# Every model and rule bot: pseudo-R^2 on the new people (no fitting to them), the forecast of the
+# second half of each session from the first (Phase 1: trials 61-120 from 1-60; Phase 2: 31-60 from
+# 1-30; hierarchical models only), and the problem-level mean squared error of the gamble rates.
+options(knitr.kable.NA = "")
+model_tests |>
+  select(model, sample, pseudo_R2_new_people, pseudo_R2_forecast_2nd_half, problem_MSE) |>
+  pivot_wider(names_from = sample, values_from = c(pseudo_R2_new_people, pseudo_R2_forecast_2nd_half, problem_MSE)) |>
+  bind_rows(rule_bots |> transmute(model = paste0("Rule bot: ", bot), sample, pseudo_R2_new_people = pseudo_R2) |>
+              pivot_wider(names_from = sample, values_from = pseudo_R2_new_people, names_prefix = "pseudo_R2_new_people_")) |>
+  arrange(desc(`pseudo_R2_new_people_Phase 1`)) |>
+  transmute(Model = model,
+            `New people, P1` = round(`pseudo_R2_new_people_Phase 1`, 3),
+            `New people, P2` = round(`pseudo_R2_new_people_Phase 2`, 3),
+            `Forecast, P1`   = round(`pseudo_R2_forecast_2nd_half_Phase 1`, 3),
+            `Forecast, P2`   = round(`pseudo_R2_forecast_2nd_half_Phase 2`, 3),
+            `Problem MSE, P1` = round(`problem_MSE_Phase 1`, 4),
+            `Problem MSE, P2` = round(`problem_MSE_Phase 2`, 4)) |>
+  knitr::kable(caption = "Exploratory: frozen models and rule bots scored on the Phase 1 (P1) and Phase 2 (P2) participants. Pseudo-R² = 1 − LL / LL(coin); 0 is a coin. Blank: not applicable.")
+```
+
+```{r}
+#| label: fig-models-pseudoR2
+#| eval: !expr have_models
+#| fig-cap: "Exploratory: pseudo-R² of the Phase 1 and Phase 2 participants' choices under models fitted on Feng & Rutledge's data and then frozen (0 = a coin). The Rational bot is scored as a Boltzmann policy with β = 2.30 from Feng's data."
+#| fig-width: 8
+#| fig-height: 5.5
+# Same models as the presentation chart.
+shown <- c("A (NUTS)" = "A (NUTS)", "A2 (variational)" = "A2 (variational)", "B-Hier (NUTS)" = "B-Hier (NUTS)",
+           "B main (MLE)" = "B main (MLE)", "A-lin (variational)" = "A-lin (variational)",
+           "C6 MOT (scratch)" = "C6 MOT (scratch)", "C4 value-based (fine-tune)" = "C4 value-based (fine-tune)",
+           "C1 EV" = "C1 EV", "C5 context-dependent (zero-shot)" = "C5 context-dep. (zero-shot)",
+           "C3 neural PT (zero-shot)" = "C3 neural PT (zero-shot)", "Rule bot: Rational" = "Rational bot (Boltzmann)")
+pseudo_r2 |>
+  filter(model %in% names(shown)) |>
+  mutate(label = factor(shown[model], levels = rev(unname(shown))),
+         sample = factor(sample, levels = c("Phase 2", "Phase 1"),
+                         labels = c("Phase 2: 246 people × 60 trials", "Phase 1: 120 people × 120 trials"))) |>
+  ggplot(aes(x = pseudo_R2, y = label, fill = sample)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.75) +
+  geom_text(aes(label = sprintf("%.3f", pseudo_R2)), position = position_dodge(width = 0.8),
+            hjust = -0.15, size = 3) +
+  scale_fill_manual(values = c("Phase 1: 120 people × 120 trials" = "#A9B4C2",
+                               "Phase 2: 246 people × 60 trials" = "#1E6E76"),
+                    breaks = c("Phase 1: 120 people × 120 trials", "Phase 2: 246 people × 60 trials")) +
+  scale_x_continuous(limits = c(0, 0.235), expand = c(0, 0)) +
+  labs(x = "Pseudo-R² on new people (0 = a coin)", y = NULL, fill = NULL) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "bottom", panel.grid.major.y = element_blank())
+```
+
+```{r}
+#| label: fig-models-effects
+#| eval: !expr have_models
+#| fig-cap: "Exploratory: rare-minus-common effect predicted by the frozen hierarchical models for each sample's size and design (point and 95% range of simulated samples), against the observed effect (solid line) and Feng & Rutledge's +4.03 (dashed)."
+#| fig-width: 8
+#| fig-height: 3.5
+model_effects |>
+  mutate(model = factor(model, levels = rev(c("A", "A2", "B-Hier", "A-lin"))),
+         sample = if_else(sample == "Phase 1", "Phase 1: 120 people × 120 trials",
+                          "Phase 2: 246 people × 60 trials")) |>
+  ggplot(aes(x = predicted_mean, y = model)) +
+  geom_vline(xintercept = 0, colour = "grey85") +
+  geom_vline(aes(xintercept = observed), linewidth = 1, colour = "#17242F") +
+  geom_vline(xintercept = original_mean, linetype = "dashed", colour = "grey45") +
+  geom_errorbar(aes(xmin = lo95, xmax = hi95), orientation = "y", width = 0.25, colour = "#1E6E76", linewidth = 0.8) +
+  geom_point(size = 2.5, colour = "#1E6E76") +
+  facet_wrap(~ sample) +
+  labs(x = "Rare − common risky choices (points)", y = NULL) +
+  theme_minimal(base_size = 12)
+```
+
+```{r}
+#| label: models-effects-table
+#| eval: !expr have_models
+model_effects |>
+  transmute(Sample = sample, Model = model,
+            `Predicted (points)` = round(predicted_mean, 2),
+            `95% range` = sprintf("[%.2f, %.2f]", lo95, hi95),
+            Observed = round(observed, 2),
+            `Percentile of observed` = round(percentile_of_observed, 1),
+            `Predicted stay effect` = round(predicted_stay, 2),
+            `Observed stay effect` = round(observed_stay, 2)) |>
+  knitr::kable(caption = "Exploratory: predicted and observed rare-minus-common effects (risky choices and stay rate), by frozen model and sample.")
+```
+
+```{r}
+#| label: models-bots-table
+#| eval: !expr have_models
+# Rule bots as Boltzmann policies. beta_frozen: fitted on Feng's data and kept for the new samples;
+# beta_refit_check: the beta that would fit the new sample best (a check only, not used for scoring).
+# In Phase 2 the lock-in and chase rules never trigger (they depend on the late-session score), so
+# those bots choose like Rational and differ only in beta.
+rule_bots |>
+  select(bot, sample, beta_frozen, feng_pseudo_R2, pseudo_R2, beta_refit_check) |>
+  pivot_wider(names_from = sample, values_from = c(pseudo_R2, beta_refit_check)) |>
+  transmute(`Rule bot` = bot, `β (Feng)` = round(beta_frozen, 2), `Pseudo-R², Feng` = round(feng_pseudo_R2, 3),
+            `Pseudo-R², P1` = round(`pseudo_R2_Phase 1`, 3), `Pseudo-R², P2` = round(`pseudo_R2_Phase 2`, 3),
+            `Best β, P1` = round(`beta_refit_check_Phase 1`, 2), `Best β, P2` = round(`beta_refit_check_Phase 2`, 2)) |>
+  knitr::kable(caption = "Exploratory: rule bots scored as Boltzmann policies, P(gamble) = σ(β·d), with β fitted on Feng & Rutledge's data and frozen.")
+```
+
 
 ## Discussion
 
